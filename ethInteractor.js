@@ -1,6 +1,7 @@
 const fs = require('fs');
 const Web3 = require('web3');
 const bitGoUTXO = require('bitgo-utxo-lib');
+const rpcStats = require('./rpcStats.js');
 const confFile = require('./confFile.js')
 const constants = require('./constants');
 const ethersUtils = require('ethers').utils
@@ -453,6 +454,7 @@ async function setupConf() {
     provider = new Web3.providers.WebsocketProvider(settings.ethnode, web3Options);
     provider.on('error', () => { log('web3 provider socket error'); });
     provider.on('end', () => { log('web3 provider socket end'); });
+    rpcStats.attach(provider);
 
         if (web3 === undefined) {
       web3 = new Web3(provider);
@@ -950,7 +952,16 @@ async function disconnectProviderSocket() {
 exports.end = clearInitializationState;
 
 // for unit tests
-exports._internal = { guardSubscription, isValidBlockHeader, readPendingImportState };
+function setStateForTest(state) {
+    ({ web3 = web3, settings = settings, delegatorContract = delegatorContract, account = account,
+        lastblocknumber = lastblocknumber, lastblockhash = lastblockhash, lasttimestamp = lasttimestamp,
+        cachedNotaryIndex = cachedNotaryIndex, cachedNotaryIAddress = cachedNotaryIAddress,
+        finalizedHeight = finalizedHeight, finalizedHeightTime = finalizedHeightTime } = state);
+    if ('lastblockhash' in state) recentHeadHashes.clear();
+}
+exports._internal = { guardSubscription, isValidBlockHeader, readPendingImportState, setStateForTest,
+    recheckCachedProofRoot, clearBlockCaches, resolveAndCacheNotaryContext, nextHeadPollDelay, pollHead,
+    getNotaryContext: () => ({ index: cachedNotaryIndex, iAddress: cachedNotaryIAddress }) };
 
 exports.web3status = async () => {
     let websocketOk = false;

@@ -6,6 +6,7 @@ const os = require('os');
 global.HOME = os.platform() === "win32" ? process.env.APPDATA : process.env.HOME;
 let ethInteractor = require('./ethInteractor.js');
 let checkAPI = require('./apiFunctions.js');
+const rpcStats = require('./rpcStats.js');
 const confFile = require('./confFile.js');
 let RPCDetails;
 let log = function () { };
@@ -139,6 +140,7 @@ const processData = async (task) => {
             }
 
             const interactorName = checkAPI.APIs(command);
+            const counted = rpcStats.forCommand(interactorName === "invalid" ? "invalid" : command);
             if (!canDispatch(task)) return;
             if (interactorName === "stop") {
                 // Finish this HTTP request before waiting for the listener to drain.
@@ -150,7 +152,7 @@ const processData = async (task) => {
                 return;
             }
             if (interactorName !== "invalid") {
-                const online = await ethInteractor.checkProvider();
+                const online = await counted(() => ethInteractor.checkProvider());
                 if (!canDispatch(task)) return;
                 if (!online) {
                     sendResponse(task, 402, 'Error', { result: { error: true, message: "web3 provider is not connected" } });
@@ -158,7 +160,7 @@ const processData = async (task) => {
                 }
             }
 
-            const interactorCall = ethInteractor[interactorName](postData.params);
+            const interactorCall = counted(() => ethInteractor[interactorName](postData.params));
             const returnData = await Promise.race([interactorCall, task.timeout]);
 
             if (!task.responseSent) {
