@@ -69,6 +69,12 @@ Optional flags:
 -testnet              Runs the Bridgekeeper for the Verus testnet
 ```
 
+To decrease the usage of the Ethereum provider, the bridgekeeper can get each new block with a timed block fetch. To use this option, set the environment variable `BRIDGEKEEPER_POLL_HEAD` to `1` before you start the bridgekeeper. See [provider_requests.md](provider_requests.md) for this option and for the other changes that decrease provider usage.
+
+```shell
+BRIDGEKEEPER_POLL_HEAD=1 yarn start -log
+```
+
 ### Running the bridgekeeper in PM2:
 ```shell
 cd ~/Verusbridgekeeper;  pm2 start start.js --name bridgekeeper -- -consolelog
