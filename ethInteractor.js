@@ -179,6 +179,22 @@ let cachedNotaryIAddress = null;
 let lastblocknumber = null;
 let lasttimestamp = null
 let lastblockhash = null;
+// State that saves provider requests. Kept in memory only, so a restart starts with none of it.
+const FINALIZED_REFRESH_MS = 360000;
+const MAX_CONFIRMED_FINAL_BLOCKS = 1000;
+const MIN_FINALITY_DEPTH = 32; // a finalized height nearer to the head than this is not believed
+let finalizedHeight = null;
+let finalizedHeightTime = 0;
+const confirmedFinalBlocks = new Set(); // heights whose cached proof root was re-checked against the chain after finality
+let confirmedFinalExportsBlock = null;  // "<height>:<hash>" of a getExports end block re-checked after finality
+let stableProofRootMemo = null;         // { headHash, height, proofRoot } for the block at head - 30
+// Optional head polling (BRIDGEKEEPER_POLL_HEAD=1) instead of the newHeads subscription.
+const SLOT_MS = 12000;
+const HEAD_POLL_OFFSETS_MS = [2000, 4000];
+const MAX_HEAD_GAP = 32;
+const MAX_RECENT_HEADS = 64;
+const recentHeadHashes = new Map(); // block number -> hash of the heads that pollHead accepted
+let headPollTimer = null;
 let notarizationEvent = undefined;
 let blockEvent = undefined;
 let webSocketFault = false;
@@ -520,6 +536,12 @@ function computeRejectVoteKey(importTxid) {
     );
 }
 
+function isActiveMappingFor(mapping, myMain) {
+    const main = (mapping.main || mapping[0] || '').toLowerCase();
+    const state = Number(mapping.state || mapping[2] || 0);
+    return main === myMain && state === 1;
+}
+
 async function resolveAndCacheNotaryContext() {
     if (!account || !account.address) {
         cachedNotaryIndex = null;
@@ -528,6 +550,19 @@ async function resolveAndCacheNotaryContext() {
     }
 
     const myMain = account.address.toLowerCase();
+
+    // Our entry is already known: re-read only that entry (2 reads). Scan the whole list only if it changed.
+    if (cachedNotaryIndex != null && cachedNotaryIAddress) {
+        const [iAddress, mapping] = await Promise.all([
+            delegatorContract.methods.notaries(cachedNotaryIndex).call(),
+            delegatorContract.methods.notaryAddressMapping(cachedNotaryIAddress).call()
+        ]);
+        if (typeof iAddress === 'string' && iAddress.toLowerCase() === cachedNotaryIAddress.toLowerCase() &&
+            isActiveMappingFor(mapping, myMain)) {
+            return;
+        }
+    }
+
     const discoveredNotaries = await getNotaryIAddresses();
 
     let foundIndex = null;
@@ -536,9 +571,7 @@ async function resolveAndCacheNotaryContext() {
     for (let i = 0; i < discoveredNotaries.length; i++) {
         const iAddress = discoveredNotaries[i];
         const mapping = await delegatorContract.methods.notaryAddressMapping(iAddress).call();
-        const main = (mapping.main || mapping[0] || '').toLowerCase();
-        const state = Number(mapping.state || mapping[2] || 0);
-        if (main === myMain && state === 1) {
+        if (isActiveMappingFor(mapping, myMain)) {
             foundIndex = i;
             foundIAddress = iAddress;
             break;
@@ -825,6 +858,10 @@ exports.init = async (config = {}) => {
     lastblocknumber = null;
     lasttimestamp = null;
     lastblockhash = null;
+    recentHeadHashes.clear();
+    finalizedHeight = null;
+    finalizedHeightTime = 0;
+    forgetConfirmedBlocks();
     inFlightImports.clear();
     inFlightNotarizations.clear();
     inFlightVotes.clear();
@@ -897,6 +934,8 @@ async function clearInitializationState() {
 }
 
 async function disconnectProviderSocket() {
+    clearTimeout(headPollTimer);
+    headPollTimer = null;
     try {
         notarizationEvent?.unsubscribe(function() {});
         blockEvent?.unsubscribe(function() {});
@@ -981,12 +1020,14 @@ function eventListener(notarizerAddress) {
       }).on("changed", function() {
           log('***** EVENT: New Notarization, Clearing the cache(changed)**********');
           clearCachedApis();
-          clearCachedBlocks();
+          clearBlockCaches();
       });
       guardSubscription(notarizationEvent, "notarizationEvent");
     }
 
-    if (blockEvent === undefined) {
+    if (process.env.BRIDGEKEEPER_POLL_HEAD === '1') {
+      if (headPollTimer === null) scheduleHeadPoll();
+    } else if (blockEvent === undefined) {
       blockEvent = web3.eth.subscribe('newBlockHeaders', (error, blockHeader) => {
         if (error) {
           console.error("blockEvent error:", error);
@@ -996,7 +1037,7 @@ function eventListener(notarizerAddress) {
           try {
                     if (lastblockhash && typeof blockHeader.parentHash === 'string' && blockHeader.number === lastblocknumber + 1 &&
                             blockHeader.parentHash.toLowerCase() !== lastblockhash.toLowerCase()) {
-                        clearCachedBlocks();
+                        clearBlockCaches();
                         clearCachedApis();
                     }
           lastblocknumber = blockHeader.number;
@@ -1010,6 +1051,103 @@ function eventListener(notarizerAddress) {
       });
       guardSubscription(blockEvent, "blockEvent");
     }
+}
+
+function forgetConfirmedBlocks() {
+    confirmedFinalBlocks.clear();
+    confirmedFinalExportsBlock = null;
+    stableProofRootMemo = null;
+}
+
+function clearBlockCaches() {
+    forgetConfirmedBlocks();
+    return clearCachedBlocks();
+}
+
+// Height of the newest finalized block, refreshed every 6 minutes. null when the node gives none.
+// A value that is out of date is only lower than the true one, so it never marks a block final too early.
+// Ethereum makes a block final 64 blocks or more behind the head. A height nearer to the head than
+// MIN_FINALITY_DEPTH comes from a node that does not report finality correctly, so it is not used.
+// The result is also null until the head is known.
+async function getFinalizedHeight() {
+    if (Date.now() - finalizedHeightTime >= FINALIZED_REFRESH_MS) {
+        finalizedHeightTime = Date.now();
+        try {
+            const block = await web3.eth.getBlock('finalized');
+            if (Number.isSafeInteger(block?.number)) finalizedHeight = block.number;
+            if (finalizedHeight != null && lastblocknumber != null && finalizedHeight > lastblocknumber - MIN_FINALITY_DEPTH) {
+                log(`finalized height ${finalizedHeight} is too near the head ${lastblocknumber}, not used`);
+            }
+        } catch (error) {
+            log("finalized block not available: " + errorMessage(error));
+        }
+    }
+    if (finalizedHeight == null || lastblocknumber == null) return null;
+    return finalizedHeight <= lastblocknumber - MIN_FINALITY_DEPTH ? finalizedHeight : null;
+}
+
+// Milliseconds until the next head poll: 2 s into each 12 s slot, and again at 4 s if that slot's block is not here yet.
+// Slots are counted from the timestamp of the last head.
+function nextHeadPollDelay(now, headTimestampMs) {
+    if (headTimestampMs == null || !Number.isFinite(headTimestampMs)) return HEAD_POLL_OFFSETS_MS[0];
+    const sinceHead = now - headTimestampMs;
+    const intoSlot = ((sinceHead % SLOT_MS) + SLOT_MS) % SLOT_MS;
+    if (sinceHead >= SLOT_MS) {
+        for (const offset of HEAD_POLL_OFFSETS_MS) {
+            if (intoSlot < offset) return offset - intoSlot;
+        }
+    }
+    return SLOT_MS - intoSlot + HEAD_POLL_OFFSETS_MS[0];
+}
+
+function scheduleHeadPoll() {
+    const delay = nextHeadPollDelay(Date.now(), lasttimestamp == null ? null : Number(lasttimestamp) * 1000);
+    const timer = setTimeout(async () => {
+        try {
+            await pollHead();
+        } catch (error) {
+            log("head poll failed: " + errorMessage(error));
+        }
+        if (headPollTimer === timer) scheduleHeadPoll();
+    }, delay);
+    timer.unref();
+    headPollTimer = timer;
+}
+
+// True when `block` descends from the last head. Fetches the blocks in between that were not seen.
+async function headConnects(block, lastNumber, lastHash) {
+    let parentHash = block.parentHash;
+    let number = block.number - 1;
+    for (; number > lastNumber && block.number - number <= MAX_HEAD_GAP; number--) {
+        const parent = await web3.eth.getBlock(number);
+        if (typeof parentHash !== 'string' || parent?.hash?.toLowerCase() !== parentHash.toLowerCase()) return false;
+        parentHash = parent.parentHash;
+    }
+    return number === lastNumber && typeof parentHash === 'string' && parentHash.toLowerCase() === lastHash.toLowerCase();
+}
+
+// Any new head that does not descend from the last one (also one with the same or a lower number) means a
+// block was replaced, so the caches are cleared.
+// The exception is an older head that pollHead accepted before. It comes from a provider node that is
+// behind, and it replaces nothing, so it is ignored. If the chain did go back to that block, the next
+// head has a number that is not above the last one and a hash that was not seen, and that clears the caches.
+async function pollHead() {
+    const block = await web3.eth.getBlock('latest');
+    if (!isValidBlockHeader(block)) return;
+    const blockHash = block.hash.toLowerCase();
+    if (lastblockhash && blockHash === lastblockhash.toLowerCase()) return;
+    if (lastblockhash && block.number < lastblocknumber && recentHeadHashes.get(block.number) === blockHash) return;
+    if (lastblockhash && !(await headConnects(block, lastblocknumber, lastblockhash))) {
+        recentHeadHashes.clear();
+        clearBlockCaches();
+        clearCachedApis();
+    }
+    recentHeadHashes.set(block.number, blockHash);
+    if (recentHeadHashes.size > MAX_RECENT_HEADS) recentHeadHashes.delete(recentHeadHashes.keys().next().value);
+    lastblocknumber = block.number;
+    lasttimestamp = block.timestamp;
+    lastblockhash = block.hash;
+    log("New block received", block.number);
 }
 
 function amountFromValue(incoming) {
@@ -1388,7 +1526,7 @@ async function restoreProviderSocket() {
       log("Attempting to restore web3 provider...");
       let online = await setupConf();
       if (online) {
-        await Promise.all([clearCachedApis(), clearCachedBlocks()]);
+        await Promise.all([clearCachedApis(), clearBlockCaches()]);
         eventListener(settings.delegatorcontractaddress);
         log("web3 provider restored successfully");
       } else {
@@ -1611,12 +1749,28 @@ exports.getExports = async(input) => {
     heightstart = heightstart == 1 ? 0 : heightstart;
 
     try {
-        const [lastCTransferArray, lastGetExport, cachedBlockHash, canonicalBlock] = await Promise.all([
+        const [lastCTransferArray, lastGetExport, cachedBlockHashJson] = await Promise.all([
             getCachedApi('lastgetExports'),
             getCachedApi('lastgetExportResult'),
-            getCachedApi('lastgetExportsBlockHash'),
-            web3.eth.getBlock(heightend)
+            getCachedApi('lastgetExportsBlockHash')
         ]);
+        // The cache stores JSON, so parse the hash before it is compared.
+        const parsedBlockHash = cachedBlockHashJson ? JSON.parse(cachedBlockHashJson) : null;
+        const cachedBlockHash = typeof parsedBlockHash === 'string' ? parsedBlockHash : null;
+        const exportsBlockKey = `${heightend}:${cachedBlockHash}`;
+
+        // Skip the fetch of the end block once its hash was re-checked after finality.
+        let canonicalBlock;
+        if (cachedBlockHash && confirmedFinalExportsBlock === exportsBlockKey) {
+            canonicalBlock = { hash: cachedBlockHash };
+        } else {
+            const finalHeight = await getFinalizedHeight();
+            canonicalBlock = await web3.eth.getBlock(heightend);
+            if (cachedBlockHash && canonicalBlock?.hash?.toLowerCase() === cachedBlockHash.toLowerCase() &&
+                finalHeight != null && Number(heightend) <= finalHeight) {
+                confirmedFinalExportsBlock = exportsBlockKey;
+            }
+        }
 
         if (lastCTransferArray == srtInput && lastGetExport && cachedBlockHash && canonicalBlock?.hash &&
             cachedBlockHash.toLowerCase() === canonicalBlock.hash.toLowerCase()) {
@@ -1751,16 +1905,23 @@ exports.getBestProofRoot = async(input) => {
         if(bestindex != -1)
             latestProofHeight = proofroots[bestindex].height;
 
-        if (parseInt(latestProofHeight) >= (parseInt(latestBlock) - 30)) {
-            latestproofroot = proofroots[bestindex];
-        } else {
-            // Potential save calls to getProofRoot by caching last proof root at latestBlock - 30;
-            latestproofroot = await getProofRoot(parseInt(latestBlock) - 30);
-        }
-
+        // Fetch the block at latestBlock - 30 once, and keep it until the hash of the head changes.
+        const stableHeight = parseInt(latestBlock) - 30;
+        const headHash = lastblockhash;
         let laststableproofroot = null;
 
-        laststableproofroot = await getProofRoot(parseInt(latestBlock) - 30);
+        if (headHash && stableProofRootMemo?.headHash === headHash && stableProofRootMemo.height === stableHeight) {
+            laststableproofroot = stableProofRootMemo.proofRoot;
+        } else {
+            laststableproofroot = await getProofRoot(stableHeight);
+            stableProofRootMemo = headHash ? { headHash, height: stableHeight, proofRoot: laststableproofroot } : null;
+        }
+
+        if (parseInt(latestProofHeight) >= stableHeight) {
+            latestproofroot = proofroots[bestindex];
+        } else {
+            latestproofroot = laststableproofroot;
+        }
 
         if (InteractorConfig.debugnotarization) {
             console.log("getbestproofroot result:", { bestindex, validindexes, latestproofroot, laststableproofroot });
@@ -1878,20 +2039,34 @@ function cachedProofRootMatchesBlock(cachedProofRoot, block) {
         normalizeProofRootPower(cachedProofRoot.power) !== undefined;
 }
 
+// Fetches the block behind a cached proof root and compares the two, unless that was already done after the
+// block became final. Returns cachedBlock as null when the cached copy does not match the chain.
+async function recheckCachedProofRoot(height, cachedBlock, label) {
+    if (!cachedBlock || confirmedFinalBlocks.has(`${height}`)) {
+        return { cachedBlock };
+    }
+    const isOnline = await isProviderSocketOnline();
+    if (isOnline !== true) {
+        throw new Error(`[${label}] web3 provider is not connected`);
+    }
+    // Read the finalized height before the block, so the block was already final when it was fetched.
+    const finalHeight = await getFinalizedHeight();
+    const block = await web3.eth.getBlock(height);
+    if (!cachedProofRootMatchesBlock(JSON.parse(cachedBlock), block)) {
+        return { cachedBlock: null, block };
+    }
+    if (finalHeight != null && Number(height) <= finalHeight) {
+        if (confirmedFinalBlocks.size >= MAX_CONFIRMED_FINAL_BLOCKS) confirmedFinalBlocks.clear();
+        confirmedFinalBlocks.add(`${height}`);
+    }
+    return { cachedBlock, block };
+}
+
 async function getProofRoot(height = "latest") {
     let block;
     let latestproofroot = {};
     let cachedBlock = await getCachedBlock(`${height}`);
-    if (cachedBlock) {
-        const isOnline = await isProviderSocketOnline();
-        if (isOnline !== true) {
-            throw new Error("[getProofRoot] web3 provider is not connected");
-        }
-        block = await web3.eth.getBlock(height);
-        if (!cachedProofRootMatchesBlock(JSON.parse(cachedBlock), block)) {
-            cachedBlock = null;
-        }
-    }
+    ({ cachedBlock, block } = await recheckCachedProofRoot(height, cachedBlock, "getProofRoot"));
     if (!cachedBlock)
     {
         let isOnline = await isProviderSocketOnline();
@@ -1972,16 +2147,7 @@ async function checkProofRoot({height, stateroot, blockhash, power, gasprice, ve
     let gasToCheckInSats = BigInt(util.convertToInt64(gasprice || "0"));
     
     let cachedBlock = await getCachedBlock(`${height}`);
-    if (cachedBlock) {
-        const isOnline = await isProviderSocketOnline();
-        if (isOnline !== true) {
-            throw new Error("[checkProofRoot] web3 provider is not connected");
-        }
-        block = await web3.eth.getBlock(height);
-        if (!cachedProofRootMatchesBlock(JSON.parse(cachedBlock), block)) {
-            cachedBlock = null;
-        }
-    }
+    ({ cachedBlock, block } = await recheckCachedProofRoot(height, cachedBlock, "checkProofRoot"));
     let gasPriceInSATS = BigInt(0);
     let checkPassed = false;
     
